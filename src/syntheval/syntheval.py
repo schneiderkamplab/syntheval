@@ -547,10 +547,8 @@ class SynthEval():
         errs_df = errs_df.set_index('dataset')
         rank_df = rank_df.set_index('dataset')
 
-        #TODO: make a headsup print on how the ranking is interpreted (e.g. higher is better, etc.) based on the strategy chosen.
         match rank_strategy:
-            case 'extremes': 
-                rank_df = extremes_ranking(rank_df, utility_mets, privacy_mets, fairness_mets)
+            case 'extremes': rank_df = extremes_ranking(rank_df, utility_mets, privacy_mets, fairness_mets)
             case 'numeric': rank_df = numeric_ranking(rank_df, utility_mets, privacy_mets, fairness_mets)
             case 'linear': rank_df = linear_ranking(rank_df, utility_mets, privacy_mets, fairness_mets)
             case 'quantile': rank_df = quantile_ranking(rank_df, utility_mets, privacy_mets, fairness_mets)
