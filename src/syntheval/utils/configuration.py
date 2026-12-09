@@ -6,6 +6,7 @@ import json
 import warnings
 
 from pandas import DataFrame
+from pandas.api.types import is_integer_dtype, is_string_dtype
 
 class AnalysisConfig:
     """ Advanced class for providing analysis_target configuration beyond just the target variable.
@@ -36,7 +37,13 @@ class AnalysisConfig:
         self.target_types = {}
 
         for var in self.target_vars:
-            if dataset[var].dtype == "object" or dataset[var].dtype == "int":
+            # if dataset[var].dtype == "object" or dataset[var].dtype == "int":
+            #     self.target_types[var] = self.num_uniques[var]
+            # else:
+            #     self.target_types[var] = "num"
+
+            dtype = dataset[var].dtype
+            if is_string_dtype(dataset[var]) or is_integer_dtype(dtype):
                 self.target_types[var] = self.num_uniques[var]
             else:
                 self.target_types[var] = "num"
