@@ -9,13 +9,19 @@ import time
 import threading
 import warnings
 import io
+from numbers import Real
 
 import asyncio
 import traceback
 from tqdm import tqdm
 
 import pandas as pd
+from rich import box
+from rich.cells import cell_len
+from rich.console import Console
 from rich.live import Live
+from rich.table import Table
+from rich.text import Text
 from typing import Literal, List, Dict
 from pandas import DataFrame
 
@@ -24,7 +30,7 @@ from .utils.rich_console import RichConsole, in_notebook
 from .utils.ascii_console import AsciiConsole
 from .utils.preprocessing import consistent_label_encoding
 from .utils.configuration import AnalysisConfig, _analysis_target_parser
-from .utils.postprocessing import extremes_ranking, linear_ranking, quantile_ranking, summation_ranking
+from .utils.postprocessing import extremes_ranking, linear_ranking, quantile_ranking, summation_ranking, numeric_ranking
 from .utils.variable_detection import get_cat_variables, check_missing_values
 
 loaded_metrics = load_metrics()
@@ -375,7 +381,59 @@ class SynthEval():
         self._raw_results = raw_results
         return key_results
 
-    def benchmark(self, dfs_or_path: Dict[str, DataFrame] | str, analysis_target=None, presets_file=None, rank_strategy='summation', **kwargs):
+    def _print_benchmark_results(self, vals_df, errs_df, rank_df, rank_strategy):
+        def format_value(value):
+            if pd.isna(value):
+                return "-"
+            if isinstance(value, Real):
+                return f"{value:.4f}"
+            return str(value)
+
+        console = Console(no_color=self.console == 'ascii')
+        table_box = box.ASCII if self.console == 'ascii' else box.ROUNDED
+
+        def print_tables(title, dataframe, errors=None):
+            metric_width = min(30, max([len("Metric")] + [cell_len(str(metric)) for metric in dataframe.columns]))
+            batches = []
+            batch = []
+            used_width = metric_width + 4
+            for dataset in dataframe.index:
+                cells = []
+                for metric in dataframe.columns:
+                    value = format_value(dataframe.loc[dataset, metric])
+                    if errors is not None:
+                        error = format_value(errors.loc[dataset, metric])
+                        if error != "-":
+                            value += f" +/- {error}"
+                    cells.append(value)
+                width = min(24, max([1, cell_len(str(dataset))] + [cell_len(cell) for cell in cells]))
+                if batch and used_width + width + 3 > console.width:
+                    batches.append(batch)
+                    batch = []
+                    used_width = metric_width + 4
+                batch.append((dataset, width, cells))
+                used_width += width + 3
+            if batch:
+                batches.append(batch)
+
+            for batch in batches:
+                table = Table(title=title, box=table_box)
+                table.add_column("Metric", width=metric_width, overflow="fold")
+                for dataset, width, _ in batch:
+                    table.add_column(Text(str(dataset)), width=width, justify="right", overflow="fold")
+                for row, metric in enumerate(dataframe.columns):
+                    table.add_row(Text(str(metric)), *(Text(cells[row]) for _, _, cells in batch))
+                console.print(table)
+
+        print_tables("Benchmark results (value +/- error)", vals_df, errs_df)
+        if rank_strategy == 'extremes':
+            console.print("Using extremes ranking strategy: best score gets 1, worst gets 0, everything else gets 0.5. I.e. higher rank is better.")
+        if rank_strategy == 'numeric':
+            console.print("Using numeric ranking strategy: ranks are assigned based on position in sorted order. I.e. lower rank is better.")
+        print_tables(f"Benchmark ranking ({rank_strategy}; higher is better)", rank_df)
+
+    def benchmark(self, dfs_or_path: Dict[str, DataFrame] | str, analysis_target=None, presets_file=None, 
+                  rank_strategy: Literal['summation', 'extremes', 'quantile', 'linear', 'numeric'] = 'summation', **kwargs):
         """Method for running SynthEval multiple times across all synthetic data files in a
         specified directory. Making a results file, and calculating rank-derived utility 
         and privacy scores.
@@ -383,7 +441,15 @@ class SynthEval():
         Parameters:
             dfs_or_path         : dict of dataframes or string like '/example/ex_data_dir/' to folder with datasets
             analysis_target     : string column name of categorical variable to check, or an AnalysisConfig instance
-            rank_strategy       : {default='summation', 'normal', 'quantile', 'linear'}, see descriptions below.
+            presets_file        : preset name or path to a JSON metric configuration
+            rank_strategy       : {default='summation', 'extremes', 'quantile', 'linear', 'numeric'}, see descriptions below.
+            **kwargs            : metric keywords and their options, as in evaluate
+
+        Console output follows the instance's console setting. Results and rankings
+        are shown with metrics as rows and datasets as columns; 'off' suppresses
+        the report, but not metric warnings or errors. Zero-only dimension scores
+        and redundant dimension scores for single-dimension benchmarks are omitted
+        from the report, not from the returned dataframes or CSV files.
 
         Deprecated:
             analysis_target_var : deprecated alias for analysis_target. Will be removed in a future release.
@@ -392,8 +458,9 @@ class SynthEval():
             "summation": Uses default normalisation sums the normalised numbers. A higher number is better.
             "linear": Apply min-max scaling to the normalised columns, take the row sum as rank. Appropriate when there is enough separation between scores that we can trust a linear scale like this.
             "quantile": The normalised numbers are converted to quantiles and then summed. Appropriate for lots of samples that are not all on top of each other, e.g. high variance, uniform distribution etc.
-            "normal": Map worst and best score to 0 and 1 respectively, everything else is 0.5. This scheme works to separate overall best and worst from normally distributed mass, where we may not be able to say much objectively founded about the intermediate results subject to noise.
-            
+            "extremes": Map worst and best score to 0 and 1 respectively, everything else is 0.5. This scheme works to separate overall best and worst from normally distributed mass, where we may not be able to say much objectively founded about the intermediate results subject to noise.
+            "numeric": Classic ranking scheme, order the results, assign number based on position. Overall rank is the average of the ranks for each metric. Lower rank is better.
+
         Returns:
             comb_df : dataframe with the metrics and their rank derived scores
             rank_df : dataframe with the ranks used to make the scores
@@ -402,16 +469,11 @@ class SynthEval():
             >>> import pandas as pd
             >>> real_data = pd.read_csv('guides/example/penguins_train.csv')
             >>> synthetic_data = pd.read_csv('guides/example/penguins_BN_syn.csv')
-            >>> SE = SynthEval(real_data, verbose = False)
+            >>> SE = SynthEval(real_data, verbose = False, console = 'off', enable_plots = False)
             >>> res, rank = SE.benchmark({'d1':synthetic_data, 'd2':synthetic_data}, analysis_target='species', rank_strategy='summation', p_mse={})
             >>> isinstance(res, pd.DataFrame)
             True
         """
-        # TODO: integrate the rich console with this method as well.
-        # Part to avoid printing in the following and resetting to user preference after
-        reset_verbose, reset_plotting, reset_console = self.verbose, self.enable_plots, self.console
-        self.verbose, self.enable_plots, self.console = False, False, 'off'
-
         # Part to process the input
         if isinstance(dfs_or_path, str):
             assert os.path.isdir(dfs_or_path), 'Input is not a valid directory'
@@ -435,16 +497,32 @@ class SynthEval():
 
         # Evaluate the datasets in parallel
         from joblib import Parallel, delayed
-        res_list = Parallel(n_jobs=-2)(
-            delayed(self.evaluate)(dataframe, analysis_target, presets_file, **metric_kwargs)
-            for dataframe in df_dict.values()
-        )
+        reset_verbose, reset_plotting, reset_console = self.verbose, self.enable_plots, self.console
+        self.verbose, self.enable_plots, self.console = False, False, 'off'
+        try:
+            res_list = Parallel(n_jobs=-2)(
+                delayed(self.evaluate)(dataframe, analysis_target, presets_file, **metric_kwargs)
+                for dataframe in df_dict.values()
+            )
+        finally:
+            self.verbose, self.enable_plots, self.console = reset_verbose, reset_plotting, reset_console
         
         results = {}
         for res, key in zip(res_list,list(df_dict.keys())): results[key] = res
 
         # Part to postprocess the results, format and rank them in a csv file.
+        for key, df in results.items():
+            if df is None or df.empty:
+                raise ValueError(f"Benchmark produced no metric results for dataset {key!r}.")
+            if df['metric'].duplicated().any():
+                raise ValueError(f"Benchmark metric names must be unique for dataset {key!r}.")
+
         tmp_df = results[list(results.keys())[0]]
+        expected_dims = tmp_df.set_index('metric')['dim']
+        for key, df in results.items():
+            dims = df.set_index('metric')['dim']
+            if set(dims.index) != set(expected_dims.index) or not dims.reindex(expected_dims.index).equals(expected_dims):
+                raise ValueError(f"Benchmark metric results or dimensions differ for dataset {key!r}.")
 
         utility_mets = tmp_df[tmp_df['dim'] == 'u']['metric'].tolist()
         privacy_mets = tmp_df[tmp_df['dim'] == 'p']['metric'].tolist()
@@ -471,9 +549,9 @@ class SynthEval():
 
         #TODO: make a headsup print on how the ranking is interpreted (e.g. higher is better, etc.) based on the strategy chosen.
         match rank_strategy:
-            case 'normal': 
+            case 'extremes': 
                 rank_df = extremes_ranking(rank_df, utility_mets, privacy_mets, fairness_mets)
-                print("Using normal ranking strategy: best score gets 1, worst gets 0, everything else gets 0.5. I.e. higher rank is better.")
+            case 'numeric': rank_df = numeric_ranking(rank_df, utility_mets, privacy_mets, fairness_mets)
             case 'linear': rank_df = linear_ranking(rank_df, utility_mets, privacy_mets, fairness_mets)
             case 'quantile': rank_df = quantile_ranking(rank_df, utility_mets, privacy_mets, fairness_mets)
             case 'summation': rank_df = summation_ranking(rank_df, utility_mets, privacy_mets, fairness_mets)
@@ -499,5 +577,12 @@ class SynthEval():
         vals_df.to_csv('SE_benchmark_results' +'_' +name_tag+ '.csv')
         temp_df.to_csv('SE_benchmark_ranking' +'_' +name_tag+ '.csv')
 
-        self.verbose, self.enable_plots, self.console = reset_verbose, reset_plotting, reset_console
+        if self.console in ('rich', 'ascii'):
+            single_dimension = tmp_df['dim'].nunique(dropna=False) == 1
+            hidden_ranks = [
+                column for column in ('u_rank', 'p_rank', 'f_rank')
+                if single_dimension or rank_df[column].eq(0).all()
+            ]
+            self._print_benchmark_results(vals_df, errs_df, rank_df.drop(columns=hidden_ranks), rank_strategy)
+
         return comb_df, rank_df
