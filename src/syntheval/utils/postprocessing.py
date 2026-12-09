@@ -55,6 +55,18 @@ def extremes_ranking(dataframe, utility_mets, privacy_mets, fairness_mets):
     res_df['f_rank'] = res_df[fairness_mets].sum(axis=1)
     return res_df
 
+def numeric_ranking(dataframe, utility_mets, privacy_mets, fairness_mets):
+    """ Classic ranking scheme, order the results, assign number based on position.
+    overall rank is the average of the ranks for each metric. Lower rank is better.
+    """
+    res_df = dataframe.astype(float).apply(lambda x: x.rank(method='min', ascending=False))
+    
+    res_df['rank'] = res_df.mean(axis=1)
+    res_df['u_rank'] = res_df[utility_mets].mean(axis=1)
+    res_df['p_rank'] = res_df[privacy_mets].mean(axis=1)
+    res_df['f_rank'] = res_df[fairness_mets].mean(axis=1)
+    return res_df
+
 def quantile_ranking(dataframe, utility_mets, privacy_mets, fairness_mets):
     """Expermental: Use only if you have enough samples! Sort the results into
     four quantiles and score them 0, 1, 2, 3. Appropriate for lots of samples that
